@@ -59,7 +59,7 @@ void *HeapAlloc(HANDLE, DWORD, size_t); void *HeapReAlloc(HANDLE, DWORD, void*, 
 HANDLE GetProcessHeap(void); HANDLE CreateThread(void*, size_t, THREADPROC, void*, DWORD, DWORD*);
 HANDLE CreateFileW(LPCWSTR, DWORD, DWORD, void*, DWORD, DWORD, HANDLE); BOOL WriteFile(HANDLE, const void*, DWORD, DWORD*, void*);
 BOOL CloseHandle(HANDLE); BOOL DeleteFileW(LPCWSTR); BOOL MoveFileExW(LPCWSTR, LPCWSTR, DWORD); void Sleep(DWORD);
-DWORD GetFileAttributesW(LPCWSTR);
+DWORD GetFileAttributesW(LPCWSTR); HANDLE OpenProcess(DWORD, BOOL, DWORD); HANDLE GetCurrentProcess(void); DWORD GetTickCount(void);
 BOOL CreateProcessW(LPCWSTR, LPWSTR, void*, void*, BOOL, DWORD, void*, LPCWSTR, STARTUPINFOW*, PROCESS_INFORMATION*);
 /* winhttp */
 typedef void *HINTERNET;
@@ -96,7 +96,8 @@ HWND FindWindowW(LPCWSTR, LPCWSTR); BOOL SetProcessDPIAware(void); HDC GetDC(HWN
 int wsprintfW(LPWSTR, LPCWSTR, ...); UINT RegisterWindowMessageW(LPCWSTR); int GetSystemMetrics(int);
 BOOL ScreenToClient(HWND, POINT*); int DrawTextW(HDC, LPCWSTR, int, RECT*, UINT);
 BOOL TrackMouseEvent(TRACKMOUSEEVENT*); BOOL PostMessageW(HWND, UINT, WPARAM, LPARAM);
-BOOL IsWindowVisible(HWND); BOOL IsIconic(HWND); HCURSOR SetCursor(HCURSOR); int MessageBoxW(HWND, LPCWSTR, LPCWSTR, UINT);
+BOOL IsWindowVisible(HWND); BOOL IsIconic(HWND); short GetAsyncKeyState(int); HWND GetForegroundWindow(void);
+DWORD GetWindowThreadProcessId(HWND, DWORD*); HCURSOR SetCursor(HCURSOR); int MessageBoxW(HWND, LPCWSTR, LPCWSTR, UINT);
 /* gdi32 */
 HDC CreateCompatibleDC(HDC); HBITMAP CreateCompatibleBitmap(HDC, int, int); HGDIOBJ SelectObject(HDC, HGDIOBJ);
 BOOL DeleteObject(HGDIOBJ); BOOL DeleteDC(HDC); BOOL BitBlt(HDC, int, int, int, int, HDC, int, int, DWORD);
@@ -110,6 +111,7 @@ BOOL Shell_NotifyIconW(DWORD, NOTIFYICONDATAW*);
 LONG RegCreateKeyExW(HKEY, LPCWSTR, DWORD, LPWSTR, DWORD, DWORD, void*, HKEY*, DWORD*);
 LONG RegSetValueExW(HKEY, LPCWSTR, DWORD, DWORD, const BYTE*, DWORD);
 LONG RegQueryValueExW(HKEY, LPCWSTR, DWORD*, DWORD*, BYTE*, DWORD*);
+BOOL OpenProcessToken(HANDLE, DWORD, HANDLE*); BOOL GetTokenInformation(HANDLE, int, void*, DWORD, DWORD*);
 LONG RegDeleteValueW(HKEY, LPCWSTR); LONG RegCloseKey(HKEY); LONG RegOpenKeyExW(HKEY, LPCWSTR, DWORD, DWORD, HKEY*);
 
 #define HKEY_CURRENT_USER ((HKEY)(LONG_PTR)((LONG)0x80000001))
@@ -124,6 +126,7 @@ LONG RegDeleteValueW(HKEY, LPCWSTR); LONG RegCloseKey(HKEY); LONG RegOpenKeyExW(
 #define WM_CLOSE 0x0010
 #define WM_QUERYENDSESSION 0x0011
 #define WM_ERASEBKGND 0x0014
+#define WM_KEYDOWN 0x0100
 #define WM_ENDSESSION 0x0016
 #define WM_SETCURSOR 0x0020
 #define WM_NCHITTEST 0x0084
@@ -145,6 +148,7 @@ LONG RegDeleteValueW(HKEY, LPCWSTR); LONG RegCloseKey(HKEY); LONG RegOpenKeyExW(
 #define WM_APP_BOUNCE (WM_APP + 3)
 #define WM_APP_MISS (WM_APP + 4)
 #define WM_APP_UPD (WM_APP + 5)
+#define WM_APP_CAL (WM_APP + 6)
 #define MY_MAGIC 0x2077D0B1u   /* метка наших собственных событий */
 
 #define WH_MOUSE_LL 14
@@ -216,9 +220,9 @@ void *memcpy(void *d, const void *s, size_t n) { volatile BYTE *p = d; const BYT
 
 /* ============================== состояние ============================== */
 #define APP_VER_MAJ 1
-#define APP_VER_MIN 2
+#define APP_VER_MIN 4
 #define APP_VER_PAT 0
-#define APP_VER_STR L"1.2"
+#define APP_VER_STR L"1.4"
 #define UPD_API   L"https://api.github.com/repos/SevereClaw/AntiDoubleClick/releases/latest"
 #define UPD_ASSET "/AntiDoubleClick.exe"
 #define CLASSNAME L"AntiDoubleClick.Window"
@@ -227,6 +231,8 @@ void *memcpy(void *d, const void *s, size_t n) { volatile BYTE *p = d; const BYT
 #define TIMER_ANIM 1
 #define TIMER_TRAY 2
 #define TIMER_UPD 3
+#define TIMER_WD 4
+#define WM_APP_STUCK (WM_APP + 7)
 #define UPD_PERIOD (6u * 60 * 60 * 1000)   /* проверка раз в 6 часов */
 #define TIMER_UP0 10
 #define BASE_W 460
@@ -245,11 +251,25 @@ static int g_sel = 0;                             /* кнопка, котору�
 static int g_autoupd = 1;
 static volatile LONG g_updBusy;
 static HANDLE g_mutex;
+
+/* автонастройка */
+enum { CAL_OFF, CAL_SINGLE, CAL_DOUBLE, CAL_DONE };
+#define CAL_SINGLES 20
+#define CAL_DOUBLES 6
+static volatile int g_cal; static volatile int g_calBtn;
+static int g_calCount, g_calBounces, g_calBounceMax, g_calBl, g_calHumanMin, g_calFlash, g_calResult, g_calWarn;
+static int g_calGaps[CAL_DOUBLES + 8], g_calNGaps, g_calHasUp; static DWORD g_calLastUp;
 static DWORD g_mask = 7;                    /* L R M */
 static DWORD g_total = 0;
 static int g_lastMs = -1;
 static int g_autostart = 0;
 static int g_pending[5]; static DWORD g_upTime[5], g_realUp[5]; static int g_hasUp[5];
+/* резервный режим (активно админ-окно): отпускание не держим, выкидываем следующее лишнее нажатие */
+static int g_winB[5], g_swallowUp[5]; static DWORD g_winT[5];
+/* сторож залипания */
+static volatile int g_rawDown[5]; static volatile LONG g_rawSeq[5];
+static int g_wdPrevSys[5], g_wdSeq[5], g_wdStuck[5], g_wdFixes[5], g_wdIgnore[5];
+static int g_selfElevated, g_fgCacheElev; static HWND g_fgCacheHwnd; static DWORD g_fgCacheTick;
 
 static int g_hover, g_tracking, g_dragging, g_hintShown;
 static int g_tick, g_blink, g_glitch, g_flash;
@@ -286,7 +306,11 @@ static const BR R_AUTO = {20, 479, 152, 503}, R_AUPD = {160, 479, 330, 503}, R_C
 static BR BtnRect(int i) { BR r = {20 + i * 86, 344, 20 + i * 86 + 76, 392}; return r; }
 static BR ChkRect(int i) { BR b = BtnRect(i), r = {b.r - 28, b.t + 22, b.r, b.b}; return r; }
 
-enum { H_NONE, H_MIN, H_CLOSE, H_TOGGLE, H_SLIDER, H_AUTO, H_AUPD, H_CHECK, H_BTN0 = 10, H_CHK0 = 20 };
+static const BR R_AUTOCAL = {300, 316, 440, 340};
+static const BR R_CALZONE = {36, 226, 424, 376}, R_CAL_CANCEL = {36, 446, 156, 488}, R_CAL_APPLY = {264, 446, 424, 488};
+
+enum { H_NONE, H_MIN, H_CLOSE, H_TOGGLE, H_SLIDER, H_AUTO, H_AUPD, H_CHECK, H_BTN0 = 10, H_CHK0 = 20,
+       H_AUTOCAL = 30, H_CAL_CANCEL, H_CAL_APPLY };
 
 #define S(v) ((v) * g_dpi / 96)
 
@@ -394,7 +418,7 @@ static void SendUp(int b) {
 static void Flush(int b) {
     if (g_pending[b]) { g_pending[b] = 0; KillTimer(g_hwnd, TIMER_UP0 + b); SendUp(b); }
 }
-static void FlushAll(void) { int b; for (b = 0; b < 5; b++) Flush(b); }
+static void FlushAll(void) { int b; for (b = 0; b < 5; b++) { Flush(b); g_winB[b] = 0; g_swallowUp[b] = 0; } }
 
 static void OnMiss(int b, int ms, int soft) {
     WCHAR m[96];
@@ -411,8 +435,32 @@ static void OnBounce(int b, int ms, int soft) {
     if (IsWindowVisible(g_hwnd)) InvalidateRect(g_hwnd, NULL, FALSE);
 }
 
+/* Windows (UIPI) молча блокирует наши программные события для окон с правами выше наших.
+ * Значит, при таком активном окне придерживать отпускание нельзя: вернуть его не получится. */
+static int TokenElevated(HANDLE proc) {
+    HANDLE tok; DWORD elev = 0, len = 0; int r = -1;
+    if (OpenProcessToken(proc, 8 /*TOKEN_QUERY*/, &tok)) {
+        if (GetTokenInformation(tok, 20 /*TokenElevation*/, &elev, sizeof elev, &len)) r = elev ? 1 : 0;
+        CloseHandle(tok);
+    }
+    return r;
+}
+static int ForegroundBlocksInput(void) {
+    HWND fg; DWORD pid = 0; HANDLE p; int e;
+    if (g_selfElevated) return 0;
+    fg = GetForegroundWindow();
+    if (!fg) return 0;
+    if (fg == g_fgCacheHwnd && GetTickCount() - g_fgCacheTick < 1000) return g_fgCacheElev;
+    GetWindowThreadProcessId(fg, &pid);
+    p = OpenProcess(0x1000 /*QUERY_LIMITED_INFORMATION*/, FALSE, pid);
+    if (!p) e = 1;                               /* не можем даже посмотреть — считаем защищённым */
+    else { e = TokenElevated(p); if (e < 0) e = 1; CloseHandle(p); }
+    g_fgCacheHwnd = fg; g_fgCacheTick = GetTickCount(); g_fgCacheElev = e;
+    return e;
+}
+
 static LRESULT HookProc(int code, WPARAM wp, LPARAM lp) {
-    if (code == HC_ACTION && g_enabled) {
+    if (code == HC_ACTION) {
         MSLLHOOKSTRUCT *m = (MSLLHOOKSTRUCT*)lp;
         if (m->dwExtraInfo != MY_MAGIC) {              /* свои события пропускаем, чужие программные — фильтруем */
             int soft = (m->flags & LLMHF_INJECTED) ? 1 : 0;
@@ -424,7 +472,15 @@ static LRESULT HookProc(int code, WPARAM wp, LPARAM lp) {
             case WM_XBUTTONDOWN: down = 1; /* fallthrough */
             case WM_XBUTTONUP: b = HIWORD(m->mouseData) == 1 ? 3 : 4; break;
             }
-            if (b >= 0 && ((g_mask >> b) & 1)) {
+            if (b >= 0) {                                  /* реальное состояние кнопки — для сторожа */
+                g_rawDown[b] = down;
+                if (down) g_rawSeq[b]++;
+            }
+            if (b >= 0 && g_cal && b == g_calBtn) {         /* автонастройка: сырые события, без фильтра */
+                if (g_cal != CAL_DONE) PostMessageW(g_hwnd, WM_APP_CAL, (WPARAM)down, (LPARAM)m->time);
+                return CallNextHookEx(g_hook, code, wp, lp);
+            }
+            if (b >= 0 && g_enabled && ((g_mask >> b) & 1)) {
                 if (down) {
                     int gap = (int)(m->time - g_realUp[b]);
                     if (g_pending[b]) {                         /* дребезг: склеиваем */
@@ -433,11 +489,26 @@ static LRESULT HookProc(int code, WPARAM wp, LPARAM lp) {
                         PostMessageW(g_hwnd, WM_APP_BOUNCE, (WPARAM)(b | (soft << 8)), (LPARAM)gap);
                         return 1;
                     }
+                    if (g_winB[b] && (DWORD)(m->time - g_winT[b]) <= (DWORD)g_thrB[b]) {
+                        g_winB[b] = 0; g_swallowUp[b] = 1;     /* резервный режим: выкидываем лишнее нажатие */
+                        PostMessageW(g_hwnd, WM_APP_BOUNCE, (WPARAM)(b | (soft << 8)), (LPARAM)gap);
+                        return 1;
+                    }
+                    g_winB[b] = 0;
                     if (g_hasUp[b] && gap >= 0 && gap < 400)   /* быстрый повтор, но уже за окном */
                         PostMessageW(g_hwnd, WM_APP_MISS, (WPARAM)(b | (soft << 8)), (LPARAM)gap);
                 } else {
+                    if (g_swallowUp[b]) {                       /* отпускание выкинутого нажатия */
+                        g_swallowUp[b] = 0;
+                        g_winB[b] = 1; g_winT[b] = m->time;     /* дребезг может повториться */
+                        return 1;
+                    }
                     if (g_pending[b]) { KillTimer(g_hwnd, TIMER_UP0 + b); SendUp(b); }
                     g_realUp[b] = m->time; g_hasUp[b] = 1;
+                    if (ForegroundBlocksInput()) {              /* админ-окно: отпускание пропускаем сразу */
+                        g_winB[b] = 1; g_winT[b] = m->time;
+                        return CallNextHookEx(g_hook, code, wp, lp);
+                    }
                     g_pending[b] = 1; g_upTime[b] = m->time;
                     SetTimer(g_hwnd, TIMER_UP0 + b, (UINT)g_thrB[b], NULL);
                     return 1;                                   /* придерживаем отпускание */
@@ -446,6 +517,38 @@ static LRESULT HookProc(int code, WPARAM wp, LPARAM lp) {
         }
     }
     return CallNextHookEx(g_hook, code, wp, lp);
+}
+
+/* ============================ сторож залипания ============================ */
+/* Раз в 250 мс сверяем: мышь по факту отпущена (хук видел отпускание), а Windows считает кнопку
+ * зажатой дольше полсекунды — значит, отпускание потерялось. Отправляем его сами.
+ * Если Windows нажала кнопку, а хук этого не видел, — хук сняли: ставим заново. */
+static void Rehook(void) {
+    if (g_hook) UnhookWindowsHookEx(g_hook);
+    g_hook = SetWindowsHookExW(WH_MOUSE_LL, HookProc, g_inst, 0);
+}
+static void Watchdog(void) {
+    static const int vk[5] = { 1, 2, 4, 5, 6 };
+    int b, rehook = 0;
+    if (GetSystemMetrics(23 /*SM_SWAPBUTTON*/)) return;   /* у левшей другая раскладка кнопок — не трогаем */
+    for (b = 0; b < 5; b++) {
+        int sys = (GetAsyncKeyState(vk[b]) & 0x8000) ? 1 : 0;
+        int seq = (int)g_rawSeq[b];
+        if (sys && !g_wdPrevSys[b] && seq == g_wdSeq[b]) { rehook = 1; g_wdIgnore[b] = 1; }  /* нажатие мимо хука */
+        if (!sys) g_wdIgnore[b] = 0;
+        if (sys && !g_rawDown[b] && !g_pending[b] && !g_swallowUp[b] && !g_wdIgnore[b]) {
+            if (++g_wdStuck[b] >= 2 && g_wdFixes[b] < 3) {
+                g_wdFixes[b]++; g_wdStuck[b] = 0;
+                SendUp(b);
+                PostMessageW(g_hwnd, WM_APP_STUCK, (WPARAM)b, 0);
+            }
+        } else {
+            g_wdStuck[b] = 0;
+            if (!sys) g_wdFixes[b] = 0;
+        }
+        g_wdPrevSys[b] = sys; g_wdSeq[b] = seq;
+    }
+    if (rehook) { Rehook(); AddLog(L"ХУК МЫШИ ПЕРЕУСТАНОВЛЕН"); if (IsWindowVisible(g_hwnd)) InvalidateRect(g_hwnd, NULL, FALSE); }
 }
 
 /* ============================ автообновление ============================ */
@@ -741,6 +844,140 @@ static void Txt(HDC dc, HFONT f, COLORREF c, int x, int y, int w, int h, LPCWSTR
     SelectObject(dc, o);
 }
 
+/* ============================ автонастройка ============================ */
+static void StartCal(void) {
+    WCHAR m[64];
+    Flush(g_sel);
+    g_calBtn = g_sel;
+    g_calCount = g_calBounces = g_calBounceMax = g_calNGaps = g_calHasUp = g_calWarn = 0;
+    g_calHumanMin = 0; g_calResult = 0; g_calBl = 20;
+    g_cal = CAL_SINGLE;
+    wsprintfW(m, L"АВТОНАСТРОЙКА [%s]: ЗАМЕР...", BTN_LOG[g_calBtn]); AddLog(m);
+}
+static void StopCal(int apply) {
+    WCHAR m[64]; int b = g_calBtn;
+    if (apply && g_cal == CAL_DONE) {
+        g_thrB[b] = g_calResult; g_mask |= 1u << b; g_sel = b;
+        SaveSettings();
+        wsprintfW(m, L"АВТОНАСТРОЙКА [%s]: ОКНО %d MS", BTN_LOG[b], g_calResult);
+    } else wsprintfW(m, L"АВТОНАСТРОЙКА [%s] ОТМЕНЕНА", BTN_LOG[b]);
+    g_cal = CAL_OFF;
+    AddLog(m);
+}
+static int Round5Up(int v) { return (v + 4) / 5 * 5; }
+static void CalFinish(void) {
+    int i, j, lo, hi, thr, med;
+    /* медиана пауз двойного клика; паузы меньше половины медианы — выбросы (дребезг, не попавший в границу) */
+    for (i = 1; i < g_calNGaps; i++) for (j = i; j > 0 && g_calGaps[j - 1] > g_calGaps[j]; j--) {
+        int t = g_calGaps[j]; g_calGaps[j] = g_calGaps[j - 1]; g_calGaps[j - 1] = t;
+    }
+    med = g_calGaps[g_calNGaps / 2];
+    g_calHumanMin = med;
+    for (i = 0; i < g_calNGaps; i++) if (g_calGaps[i] * 2 >= med) { g_calHumanMin = g_calGaps[i]; break; }
+    for (i = 0; i < g_calNGaps; i++)
+        if (g_calGaps[i] * 2 < med) { g_calBounces++; if (g_calGaps[i] > g_calBounceMax) g_calBounceMax = g_calGaps[i]; }
+
+    lo = g_calBounces ? g_calBounceMax + 10 : 30;      /* запас над самым длинным дребезгом */
+    if (lo < 30) lo = 30;
+    hi = g_calHumanMin - 15;                           /* запас под самым быстрым двойным кликом */
+    thr = Round5Up(lo);
+    if (thr > hi) { thr = Round5Up((lo + hi) / 2); g_calWarn = 1; }
+    if (g_calBounceMax + 10 > THR_MAX) g_calWarn = 2;
+    if (thr < THR_MIN) thr = THR_MIN;
+    if (thr > THR_MAX) thr = THR_MAX;
+    g_calResult = thr;
+    g_cal = CAL_DONE;
+}
+static void CalEvent(int down, DWORD t) {
+    int gap;
+    if (g_cal != CAL_SINGLE && g_cal != CAL_DOUBLE) return;
+    if (!down) { g_calLastUp = t; g_calHasUp = 1; return; }
+    gap = g_calHasUp ? (int)(t - g_calLastUp) : 100000;
+    if (g_cal == CAL_SINGLE) {
+        if (gap <= 150) { g_calBounces++; if (gap > g_calBounceMax) g_calBounceMax = gap; }
+        else if (++g_calCount, g_calFlash = 3, g_calCount >= CAL_SINGLES) {
+            g_cal = CAL_DOUBLE; g_calCount = 0; g_calHasUp = 0;
+            g_calBl = g_calBounceMax ? g_calBounceMax : 20;   /* всё, что не длиннее, — дребезг */
+        }
+    } else {
+        if (gap <= g_calBl) { g_calBounces++; if (gap > g_calBounceMax) g_calBounceMax = gap; }
+        else if (gap < 500) {
+            g_calFlash = 3;
+            if (g_calNGaps < CAL_DOUBLES + 8) g_calGaps[g_calNGaps++] = gap;
+            if (!g_calHumanMin || gap < g_calHumanMin) g_calHumanMin = gap;
+            if (++g_calCount >= CAL_DOUBLES) CalFinish();
+        } else g_calFlash = 2;                         /* первый клик пары */
+    }
+    InvalidateRect(g_hwnd, NULL, FALSE);
+}
+
+static void PaintCal(HDC dc) {
+    WCHAR buf[96]; int i, total, done;
+    int step = g_cal == CAL_SINGLE ? 1 : 2;
+    Box(dc, 20, 140, 420, 364, 14, 1, RGB(11, 11, 16), 2, C_YEL);
+    Fill(dc, 34, 146, 120, 3, C_CYAN);
+    wsprintfW(buf, L"// АВТОНАСТРОЙКА :: %s", BTN_LOG[g_calBtn]);
+    Txt(dc, fMid, C_YEL, 36, 150, 300, 30, buf, DT_LEFT);
+    if (g_cal != CAL_DONE) { wsprintfW(buf, L"ШАГ %d/2", step); Txt(dc, fMono, C_CYAN, 320, 150, 104, 30, buf, DT_RIGHT); }
+    else Txt(dc, fMono, C_CYAN, 300, 150, 124, 30, L"ГОТОВО", DT_RIGHT);
+
+    if (g_cal == CAL_SINGLE) {
+        Txt(dc, fMono, C_CYAN, 36, 182, 390, 18, L"КЛИКАЙ ОДИНОЧНЫМИ КЛИКАМИ, СПОКОЙНО.", DT_LEFT);
+        Txt(dc, fMono, C_CYAN, 36, 200, 390, 18, L"НУЖНО 20 КЛИКОВ. ТАК НАЙДЁМ ДРЕБЕЗГ.", DT_LEFT);
+    } else if (g_cal == CAL_DOUBLE) {
+        Txt(dc, fMono, C_CYAN, 36, 182, 390, 18, L"ТЕПЕРЬ БЫСТРЫЕ ДВОЙНЫЕ КЛИКИ, КАК ОБЫЧНО.", DT_LEFT);
+        Txt(dc, fMono, C_CYAN, 36, 200, 390, 18, L"НУЖНО 6 ДВОЙНЫХ. ТАК УЗНАЕМ ТВОЙ ТЕМП.", DT_LEFT);
+    } else {
+        Txt(dc, fMono, C_CYAN, 36, 182, 390, 18, L"ЗАМЕР ОКОНЧЕН. ПРОВЕРЬ И ПРИМЕНИ.", DT_LEFT);
+    }
+
+    if (g_cal != CAL_DONE) {
+        COLORREF zf = g_calFlash ? RGB(0, 70, 80) : RGB(14, 18, 24);
+        Box(dc, R_CALZONE.l, R_CALZONE.t, 388, 150, 12, 1, zf, 1, g_calFlash ? C_CYAN : RGB(0, 120, 130));
+        for (i = 0; i < 4; i++) {                          /* уголки прицела */
+            int cx = i & 1 ? R_CALZONE.r - 30 : R_CALZONE.l + 14, cy = i & 2 ? R_CALZONE.b - 18 : R_CALZONE.t + 14;
+            Fill(dc, cx, cy, 16, 3, C_YEL);
+        }
+        Txt(dc, fBig, g_calFlash ? C_YELHI : C_YEL, R_CALZONE.l, R_CALZONE.t + 20, 388, 70, L"КЛИКАЙ ЗДЕСЬ", DT_CENTER);
+        wsprintfW(buf, L"КНОПКОЙ: %s", BTN_LOG[g_calBtn]);
+        Txt(dc, fMono, C_CYAN, R_CALZONE.l, R_CALZONE.t + 92, 388, 24, buf, DT_CENTER);
+    } else {
+        if (g_calBounces) wsprintfW(buf, L"ДРЕБЕЗГ НАЙДЕН: %d РАЗ, ДО %d MS", g_calBounces, g_calBounceMax);
+        else Wcpy(buf, L"ДРЕБЕЗГА НЕ ОБНАРУЖЕНО", 96);
+        Txt(dc, fMono, g_calBounces ? C_RED : C_CYAN, 36, 232, 390, 22, buf, DT_LEFT);
+        wsprintfW(buf, L"ТВОЙ БЫСТРЫЙ ДВОЙНОЙ КЛИК: ОТ %d MS", g_calHumanMin);
+        Txt(dc, fMono, C_CYAN, 36, 256, 390, 22, buf, DT_LEFT);
+        wsprintfW(buf, L"ОКНО: %d MS", g_calResult);
+        Txt(dc, fBig, C_YEL, 36, 284, 390, 64, buf, DT_LEFT);
+        if (g_calWarn == 2)      Txt(dc, fMonoS, C_RED, 36, 352, 390, 20, L"ДРЕБЕЗГ ДЛИННЕЕ 140 MS: ПОРА МЕНЯТЬ МИКРИК", DT_LEFT);
+        else if (g_calWarn == 1) Txt(dc, fMonoS, C_RED, 36, 352, 390, 20, L"ДРЕБЕЗГ БЛИЗОК К ДВОЙНОМУ КЛИКУ: КНОПКА ИЗНОШЕНА", DT_LEFT);
+        else if (!g_calBounces)  Txt(dc, fMonoS, C_GRAY, 36, 352, 390, 20, L"КНОПКА В ПОРЯДКЕ: МИНИМАЛЬНОЕ ОКНО НА ВСЯКИЙ СЛУЧАЙ", DT_LEFT);
+    }
+
+    /* прогресс */
+    total = CAL_SINGLES + CAL_DOUBLES;
+    done = g_cal == CAL_SINGLE ? g_calCount : g_cal == CAL_DOUBLE ? CAL_SINGLES + g_calCount : total;
+    for (i = 0; i < total; i++) {
+        int x0 = 36 + i * 388 / total, x1 = 36 + (i + 1) * 388 / total - 3;
+        Fill(dc, x0, 386, x1 - x0, 12, i < done ? (i < CAL_SINGLES ? C_YEL : C_CYAN) : C_YELOFF);
+    }
+    if (g_cal != CAL_DONE) {
+        if (g_calBounces) wsprintfW(buf, L"ДРЕБЕЗГ: %d (ДО %d MS)", g_calBounces, g_calBounceMax);
+        else Wcpy(buf, L"ДРЕБЕЗГ: ПОКА НЕ ВИДНО", 96);
+        Txt(dc, fMonoS, g_calBounces ? C_RED : C_GRAY, 36, 404, 220, 18, buf, DT_LEFT);
+        if (g_calHumanMin) { wsprintfW(buf, L"ДВОЙНОЙ: ОТ %d MS", g_calHumanMin); Txt(dc, fMonoS, C_CYAN, 240, 404, 184, 18, buf, DT_RIGHT); }
+    }
+
+    Box(dc, R_CAL_CANCEL.l, R_CAL_CANCEL.t, 120, 42, 8, g_hover == H_CAL_CANCEL, C_RED, 1, C_RED);
+    Txt(dc, fBtn, g_hover == H_CAL_CANCEL ? C_BLACK : C_RED, R_CAL_CANCEL.l, R_CAL_CANCEL.t, 120, 42, L"ОТМЕНА", DT_CENTER);
+    if (g_cal == CAL_DONE) {
+        Box(dc, R_CAL_APPLY.l, R_CAL_APPLY.t, 160, 42, 10, 1, g_hover == H_CAL_APPLY ? C_YELHI : C_YEL, 0, 0);
+        Txt(dc, fBtn, C_BLACK, R_CAL_APPLY.l, R_CAL_APPLY.t, 160, 42, L">> ПРИМЕНИТЬ", DT_CENTER);
+    } else {
+        Txt(dc, fMonoS, C_GRAY, 170, 446, 254, 42, L"ESC = ОТМЕНА", DT_RIGHT);
+    }
+}
+
 static void Paint(HWND h) {
     PAINTSTRUCT ps; RECT rc; int W, H, i, x, y;
     WCHAR buf[96];
@@ -811,7 +1048,8 @@ static void Paint(HWND h) {
 
     /* кнопки: клик = выбрать для настройки, квадрат = вкл/выкл */
     Txt(dc, fMono, C_YEL, 20, 318, 200, 22, L"КНОПКИ МЫШИ", DT_LEFT);
-    Txt(dc, fMonoS, C_GRAY, 200, 318, 240, 22, L"КЛИК = ВЫБРАТЬ  [#] = ВКЛ/ВЫКЛ", DT_RIGHT);
+    Box(dc, R_AUTOCAL.l, R_AUTOCAL.t, 140, 24, 6, g_hover == H_AUTOCAL, C_CYAN, 1, C_CYAN);
+    Txt(dc, fMonoS, g_hover == H_AUTOCAL ? C_BLACK : C_CYAN, R_AUTOCAL.l, R_AUTOCAL.t, 140, 24, L"АВТОНАСТРОЙКА", DT_CENTER);
     for (i = 0; i < 5; i++) {
         BR r = BtnRect(i), c = ChkRect(i);
         int on = (g_mask >> i) & 1, sel = g_sel == i, hv = g_hover == H_BTN0 + i, hc = g_hover == H_CHK0 + i;
@@ -855,6 +1093,8 @@ static void Paint(HWND h) {
             g_updBusy ? L"ЖДИ..." : L"ОБНОВИТЬ", DT_CENTER);
     }
 
+    if (g_cal) PaintCal(dc);
+
     /* журнал */
     Box(dc, 20, 506, 420, 86, 10, 1, C_PANEL, 1, C_YELDIM);
     Txt(dc, fMonoS, C_YEL, 34, 509, 300, 16, L"// ЖУРНАЛ СОБЫТИЙ", DT_LEFT);
@@ -880,6 +1120,12 @@ static int HitId(int x, int y) {
     int i;
     if (In(R_MIN, x, y)) return H_MIN;
     if (In(R_CLOSE, x, y)) return H_CLOSE;
+    if (g_cal) {
+        if (In(R_CAL_CANCEL, x, y)) return H_CAL_CANCEL;
+        if (g_cal == CAL_DONE && In(R_CAL_APPLY, x, y)) return H_CAL_APPLY;
+        return H_NONE;
+    }
+    if (In(R_AUTOCAL, x, y)) return H_AUTOCAL;
     if (In(R_TOGGLE, x, y)) return H_TOGGLE;
     if (In(R_SLIDER, x, y)) return H_SLIDER;
     if (In(R_AUTO, x, y)) return H_AUTO;
@@ -911,6 +1157,7 @@ static void ShowMain(void) {
     SetTimer(g_hwnd, TIMER_ANIM, 110, NULL);
 }
 static void HideToTray(void) {
+    if (g_cal) StopCal(0);
     ShowWindow(g_hwnd, SW_HIDE);
     KillTimer(g_hwnd, TIMER_ANIM);
     SaveSettings();
@@ -979,6 +1226,9 @@ static LRESULT WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         else if (id == H_AUTO) { SetAutostart(!g_autostart); AddLog(g_autostart ? L"АВТОЗАПУСК ВКЛЮЧЁН" : L"АВТОЗАПУСК ОТКЛЮЧЁН"); }
         else if (id == H_AUPD) { g_autoupd = !g_autoupd; SaveSettings(); AddLog(g_autoupd ? L"АВТООБНОВЛЕНИЕ ВКЛЮЧЕНО" : L"АВТООБНОВЛЕНИЕ ОТКЛЮЧЕНО"); }
         else if (id == H_CHECK) StartUpdate(UPD_MANUAL);
+        else if (id == H_AUTOCAL) StartCal();
+        else if (id == H_CAL_CANCEL) StopCal(0);
+        else if (id == H_CAL_APPLY) StopCal(1);
         else if (id >= H_CHK0) {
             int b = id - H_CHK0;
             if ((g_mask >> b) & 1) Flush(b);
@@ -996,6 +1246,7 @@ static LRESULT WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_MOUSEWHEEL: {
+        if (g_cal) return 0;
         int d = (short)HIWORD(wp) > 0 ? 5 : -5, v = g_thrB[g_sel] + d;
         if (v >= THR_MIN && v <= THR_MAX) { g_thrB[g_sel] = v; SaveSettings(); InvalidateRect(h, NULL, FALSE); }
         return 0;
@@ -1003,6 +1254,8 @@ static LRESULT WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == TIMER_TRAY) {
             if (Tray(NIM_ADD)) KillTimer(h, TIMER_TRAY);
+        } else if (wp == TIMER_WD) {
+            Watchdog();
         } else if (wp == TIMER_UPD) {
             if (g_autoupd) StartUpdate(UPD_AUTO);
         } else if (wp == TIMER_ANIM) {
@@ -1011,6 +1264,7 @@ static LRESULT WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_tick % 5 == 0) g_blink = !g_blink;
             if (g_glitch) g_glitch--; else if (Rnd() % 45 == 0) g_glitch = 2 + Rnd() % 3;
             if (g_flash) g_flash--;
+            if (g_calFlash) g_calFlash--;
             InvalidateRect(h, NULL, FALSE);
         } else if (wp >= TIMER_UP0 && wp < TIMER_UP0 + 5) {
             int b = (int)(wp - TIMER_UP0);
@@ -1026,6 +1280,14 @@ static LRESULT WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_BOUNCE: OnBounce((int)(wp & 0xFF), (int)lp, (int)((wp >> 8) & 1)); return 0;
     case WM_APP_MISS: OnMiss((int)(wp & 0xFF), (int)lp, (int)((wp >> 8) & 1)); return 0;
     case WM_APP_UPD: OnUpdateResult((int)wp, (int)lp); return 0;
+    case WM_APP_CAL: CalEvent((int)wp, (DWORD)lp); return 0;
+    case WM_APP_STUCK: {
+        WCHAR m[64];
+        wsprintfW(m, L"[%s] ЗАЛИПАНИЕ СНЯТО", BTN_LOG[(int)wp]); AddLog(m);
+        if (IsWindowVisible(h)) InvalidateRect(h, NULL, FALSE);
+        return 0;
+    }
+    case WM_KEYDOWN: if (wp == 0x1B /*ESC*/ && g_cal) { StopCal(0); InvalidateRect(h, NULL, FALSE); } return 0;
     case WM_CLOSE: HideToTray(); return 0;
     case WM_QUERYENDSESSION: SaveSettings(); return TRUE;
     case WM_ENDSESSION: if (wp) { FlushAll(); SaveSettings(); } return 0;
@@ -1098,6 +1360,9 @@ static int Main(void) {
         AddLog(L"ОБНОВЛЕНО ДО v" APP_VER_STR);
         TrayBalloon(L"ANTI//DOUBLECLICK", L"Программа обновлена до версии " APP_VER_STR);
     }
+    g_selfElevated = TokenElevated(GetCurrentProcess()) == 1;
+    if (g_selfElevated) AddLog(L"ЗАПУЩЕН ОТ АДМИНИСТРАТОРА");
+    SetTimer(g_hwnd, TIMER_WD, 250, NULL);
     StartUpdate(UPD_STARTUP);                  /* чистка .old + первая проверка через 15 с */
     SetTimer(g_hwnd, TIMER_UPD, UPD_PERIOD, NULL);
 
