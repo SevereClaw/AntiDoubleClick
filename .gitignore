@@ -1,0 +1,5 @@
+out/
+*.obj
+*.res
+*.lib
+*.def
